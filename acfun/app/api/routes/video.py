@@ -19,6 +19,7 @@ from app.api.deps import (
 )
 from app.clients.storage_client import StorageClient
 from app.core.config import Settings
+from app.core.exceptions import BadRequestError
 from app.models.user import User
 from app.schemas.common import ApiResponse, PageData, ok
 from app.schemas.video import (
@@ -164,7 +165,16 @@ async def upload_part(
     settings: Settings = Depends(get_app_settings),
     storage: StorageClient | None = Depends(get_storage),
 ):
-    data = await request.body()
+    max_part_bytes = settings.part_size_mb * 1024 * 1024
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > max_part_bytes:
+        raise BadRequestError("单个分片超过约定大小")
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > max_part_bytes:
+            raise BadRequestError("单个分片超过约定大小")
+        buf.extend(chunk)
+    data = bytes(buf)
     uid = parse_snowflake_id(upload_id, "upload_id")
     service = VideoService(db, settings, storage=storage)
     size, etag = await service.upload_part(

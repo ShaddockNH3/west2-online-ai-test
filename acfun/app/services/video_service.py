@@ -7,6 +7,7 @@ import json
 import random
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, time, timedelta
+from pathlib import PurePosixPath
 from typing import Any
 
 from redis.asyncio import Redis
@@ -347,13 +348,14 @@ class VideoService:
         if total_size <= 0 or total_size > max_bytes:
             raise BadRequestError(f"total_size 必须在 1~{max_bytes} 字节之间")
         ext = validate_extension(filename, ALLOWED_VIDEO_EXTS, "视频")
+        safe_filename = PurePosixPath(filename.replace("\\", "/")).name[:255]
         upload_id = generate_id()
         session_obj = UploadSession(
             id=upload_id,
             user_id=user_id,
             title=title.strip(),
             description=description.strip(),
-            filename=filename,
+            filename=safe_filename,
             storage_key=f"videos/{upload_id}{ext}",
             total_size=total_size,
             part_size=self.settings.part_size_mb * 1024 * 1024,

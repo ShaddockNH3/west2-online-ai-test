@@ -106,3 +106,14 @@ async def test_multipart_upload_flow(client: httpx.AsyncClient) -> None:
     done = await client.post(f"/video/upload/{upload_id}/complete", headers=user["headers"])
     assert done.status_code == 200
     assert done.json()["data"]["video_url"].endswith(".mp4")
+
+
+def test_local_storage_blocks_prefix_collision_traversal(tmp_path) -> None:
+    import pytest
+
+    from app.clients.storage_client import LocalStorageClient
+    from app.core.exceptions import BadRequestError
+
+    storage = LocalStorageClient(tmp_path / "uploads")
+    with pytest.raises(BadRequestError):
+        storage._safe_path("../uploads_evil/hack.mp4")

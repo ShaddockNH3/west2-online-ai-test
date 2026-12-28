@@ -53,7 +53,7 @@ class LocalStorageClient:
 
     def _safe_path(self, key: str) -> Path:
         target = (self.base_dir / key.lstrip("/")).resolve()
-        if not str(target).startswith(str(self.base_dir)):
+        if not target.is_relative_to(self.base_dir):
             raise BadRequestError("非法存储路径")
         return target
 
