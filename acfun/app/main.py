@@ -33,6 +33,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     setup_logging(debug=cfg.debug)
     init_id_generator(cfg.worker_id)
+    if cfg.app_env == "prod" and cfg.jwt_secret_key.startswith("change-me"):
+        logger.warning(
+            "insecure_default_jwt_secret",
+            hint="当前处于 prod 模式但仍在使用默认 JWT_SECRET_KEY，请在 .env 中替换为随机长密钥",
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

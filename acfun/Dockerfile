@@ -9,10 +9,6 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 
-COPY app ./app
-COPY alembic.ini ./
-COPY alembic ./alembic
-
 # ---- 运行阶段：精简镜像 + 非 root 用户 ----
 FROM python:3.12-slim-bookworm AS runtime
 
@@ -37,4 +33,5 @@ USER acfun
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --loop uvloop --http httptools --no-access-log"]
+# 使用 exec 让 uvicorn 替换 sh 成为 PID 1，确保 docker stop 的 SIGTERM 能触发优雅停机
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --loop uvloop --http httptools --no-access-log"]

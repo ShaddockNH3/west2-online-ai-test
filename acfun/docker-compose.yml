@@ -1,13 +1,21 @@
+x-logging: &default-logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+    compress: "true"
+
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-acfun}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-acfun}
       POSTGRES_DB: ${POSTGRES_DB:-acfun}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       # 表结构统一由 api 容器的 alembic upgrade head 管理，避免与 docker-entrypoint-initdb.d 双重初始化冲突
@@ -20,9 +28,10 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    logging: *default-logging
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -32,16 +41,17 @@ services:
       retries: 10
 
   minio:
-    # 注：minio/minio 官方仓库已从 Docker Hub 下架，使用免登录可拉取的 Chainguard 构建
+    # 注：minio/minio 官方仓库已从 Docker Hub 移除，使用免登录可拉取的 Chainguard 构建
     image: cgr.dev/chainguard/minio:latest
     restart: unless-stopped
+    logging: *default-logging
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio_data:/data
     healthcheck:
@@ -51,17 +61,21 @@ services:
       retries: 10
 
   api:
+    image: acfun-backend:latest
+    pull_policy: build
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - path: .env
         required: false
     environment:
       APP_ENV: ${APP_ENV:-prod}
       DEBUG: ${DEBUG:-false}
-      WORKER_ID: ${WORKER_ID:-1}
+      # 独立节点号变量，避免拷贝 .env.example（含 WORKER_ID=1）导致 api 与 worker 雪花 ID 撞号
+      WORKER_ID: ${API_WORKER_ID:-1}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-acfun}:${POSTGRES_PASSWORD:-acfun}@postgres:5432/${POSTGRES_DB:-acfun}
       REDIS_URL: redis://redis:6379/0
       STORAGE_BACKEND: minio
@@ -72,7 +86,7 @@ services:
       MINIO_BUCKET: ${MINIO_BUCKET:-acfun}
       JOB_QUEUE_MODE: arq
     ports:
-      - "8000:8000"
+      - "${API_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -81,16 +95,17 @@ services:
       minio:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')\""]
       interval: 10s
-      timeout: 3s
+      timeout: 5s
+      start_period: 15s
       retries: 10
 
   worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: acfun-backend:latest
+    pull_policy: never
     restart: unless-stopped
+    logging: *default-logging
     # worker 仅消费 ARQ 队列，不重复执行 alembic upgrade head 避免并发迁移竞态
     command: ["arq", "app.worker.WorkerSettings"]
     env_file:
@@ -99,7 +114,7 @@ services:
     environment:
       APP_ENV: ${APP_ENV:-prod}
       DEBUG: ${DEBUG:-false}
-      WORKER_ID: ${WORKER_ID:-2}
+      WORKER_ID: ${JOB_WORKER_ID:-2}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-acfun}:${POSTGRES_PASSWORD:-acfun}@postgres:5432/${POSTGRES_DB:-acfun}
       REDIS_URL: redis://redis:6379/0
       STORAGE_BACKEND: minio
@@ -115,6 +130,14 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "arq --check app.worker.WorkerSettings"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
 
 volumes:
   pg_data:
