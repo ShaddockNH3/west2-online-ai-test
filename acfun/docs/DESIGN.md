@@ -167,12 +167,14 @@ flowchart LR
 | --- | --- | --- |
 | **SSE 流式对话** | **两段式短事务**：流开始前查会话 + 存用户消息 → 立刻 `commit` 释放连接；流式期间 **0 DB 连接占用**；结束或断连再开短会话落库回复（标记 `interrupted`）；加 `X-Accel-Buffering: no` | 慢流式长占数据库连接池；反向代理缓冲吞掉逐字输出 |
 | **密码哈希（Argon2）** | `await asyncio.to_thread(hash_password, pwd)` / `verify_password` | CPU 密集哈希在 `async def` 里堵死事件循环 |
-| **大视频上传 & MinIO** | 分块流式读取（1MB/chunk）边校验大小边写入；`minio` Python SDK 为同步调用，统一经 `asyncio.to_thread` 执行；禁止 `await file.read()` 全量入内存 | 多人并发上传 50MB 视频 OOM；同步对象存储 SDK 堵死事件循环 |
+| **大视频上传 & MinIO** | 分块流式读取（1MB/chunk）；`MinioStorageClient` 使用 `SpooledTemporaryFile(max_size=5MB)` 超限自动溢盘；同步 `minio` SDK 统一经 `asyncio.to_thread`；分片合并对 ≥ 5MB 分片走服务端 `compose_object`，小分片自动流式合并回退 | 多人并发传 50MB 视频 OOM；同步 SDK 堵事件循环；MinIO 小分片合并报 `ValueError` |
+| **纯 ASGI 中间件 & 启动参数** | `app/api/middleware.py` 手写纯 ASGI 中间件（不用 Starlette `BaseHTTPMiddleware`）；容器内 `uvicorn` 启用 `--loop uvloop --http httptools --no-access-log` | 避开 TaskGroup/内存流开销与 SSE 断连干扰；防止 Uvicorn 默认日志打印 WS URL 里的 Token |
+| **SSE 断连写库保护** | `finally:` 中对 `interrupted=True` 的阶段二短事务走 `asyncio.create_task` + `asyncio.shield` + `contextlib.suppress(CancelledError)` | 断连触发 `CancelledError` 时普通 `await db.commit()` 会被二次取消导致记录丢失 |
 | **SQLAlchemy 异步** | `expire_on_commit=False`；关联查询显式 `JOIN` / `selectinload`；禁止把同一 `AsyncSession` 塞进 `asyncio.gather()` | `MissingGreenlet` 隐式懒加载报错、异步并发共享会话崩溃 |
 | **后台任务 / Worker** | ARQ Worker（或 `BackgroundTasks`）一律通过 `async_session_factory()` 自建独立会话 | 复用请求结束已关闭的 `AsyncSession` |
 | **连接池与停机** | `lifespan` 统一管理 DB Engine（`pool_pre_ping=True`）、Redis（`socket_timeout=0.5s`）、共享 `httpx.AsyncClient`、ARQ Pool、MinIO 客户端，并在停机时优雅释放 | 连接泄漏、每次请求重建 TCP/TLS 连接、Redis 卡死拖垮接口 |
-| **并发计数一致** | 原子 SQL `UPDATE videos SET like_count = like_count + 1`（取消用 `CASE WHEN like_count > 0 THEN like_count - 1 ELSE 0 END`，兼容 PG 与 SQLite），唯一索引兜底并翻译 `IntegrityError` | 先查再改导致的 Lost Update 竞态；SQLite 无 `GREATEST` 导致单测报错 |
-| **DB 方言兼容** | `likes` 部分唯一索引同时声明 `postgresql_where` 与 `sqlite_where`；迁移仅由 `api`（或独立 migrate 步骤）执行，`worker` 不并发跑 `alembic` | SQLite 单测索引行为不一致；双容器同时迁移竞态 |
+| **并发计数一致** | 单条原子 SQL `UPDATE ... SET ... = ... RETURNING`（递减用 `CASE WHEN ... > step THEN ... ELSE 0 END`，兼容 PG 与 SQLite），唯一索引兜底并翻译 `IntegrityError`；`recalc_counts` 用批量 `GROUP BY` 聚合只更新偏差行 | 先查再改竞态；`UPDATE + SELECT` 双往返；`3N+1` 查库爆炸；SQLite 无 `GREATEST` |
+| **DB 方言与迁移单一数据源** | `likes` 部分唯一索引同时声明 `postgresql_where` 与 `sqlite_where`；Docker Compose 中**仅**由 `api` 的 `alembic upgrade head` 建表，不挂载 `sql/init.sql` 到 `docker-entrypoint-initdb.d/` | SQLite 索引行为不一致；双重初始化触发 `relation "users" already exists` |
 
 ## 5. 雪花 ID 设计（`app/core/id_gen.py`）
 
@@ -185,9 +187,10 @@ flowchart LR
 
 ### 6.1 热门排行榜 Redis 策略
 
-- **Key 与版本号失效（零 `KEYS *` 扫描）**：维护全局版本键 `acfun:video:popular:ver`，数据键为 `acfun:video:popular:v{ver}:p{page_num}:s{page_size}`；仅缓存常规前 5 页（`1 <= page_size <= 50`），防止异常分页参数撑爆内存。
+- **Key 与单 RTT 读取（零 `KEYS *` 扫描）**：维护全局版本键 `acfun:video:popular:ver`，数据键为 `acfun:video:popular:v{ver}:p{page_num}:s{page_size}`；读取时通过 **Redis Lua 脚本在 1 次 RTT 内原子取回版本号与缓存值**（对不支持 `eval` 的 `FakeRedis` / 代理用 `weakref.WeakSet` 记忆回退，避免重复报错和 `id()` 复用风险）。
+- **零 DB 会话借出 & 预序列化直返**：`GET /video/popular` 改用 `session_factory` 按需借出连接（缓存命中时 **0 次 DB 连接借出**）；缓存中直接存放最终契约 JSON（`id` 已字符串化、时间已格式化），命中后直接 `JSONResponse` 返回，跳过 `datetime.fromisoformat()` 与 Pydantic 二次校验。
 - **热度公式**（DB 回源 SQL）：`like_count * 3 + comment_count * 5 + visit_count`，按分数与 `created_at` 倒序。
-- **写后失效**：视频投稿、点赞/取消点赞、发/删评论 **事务 `commit` 成功后** 执行 `INCR acfun:video:popular:ver`（O(1) 原子操作），使所有分页旧键逻辑失效并随 TTL 自动回收，绝不在事务内操作或使用阻塞式 `KEYS`。
+- **写后失效（仅真实变更时触发）**：视频投稿、**实际改变 DB 状态**的点赞/取消点赞（无效取消不误刷）、发/删评论 **事务 `commit` 成功后** 执行 `INCR acfun:video:popular:ver`（O(1) 原子操作），绝不在事务内操作或使用阻塞式 `KEYS`。
 - **防穿透**：非法参数直接在接口层拦 `400/422`；空结果写入占位并设短 TTL（`10s`）。
 - **防击穿**：进程内 `SingleFlight`（`asyncio.Future` 请求合并）+ Redis 分布式短锁（`SET key value NX PX 3000`），过期瞬间仅一个协程回源重建，其余等待结果或短重试。
 - **防雪崩**：基础 TTL `60s` + 随机抖动 `±10s`。
@@ -346,11 +349,11 @@ flowchart LR
 
 ### 13.1 Docker Compose 拓扑
 
-- `postgres`: `postgres:16-alpine`，命名卷持久化，`pg_isready` healthcheck
+- `postgres`: `postgres:16-alpine`，命名卷持久化，`pg_isready` healthcheck（表结构统一由 `api` 的 Alembic 管理，不重复挂载 `sql/init.sql`）
 - `redis`: `redis:7-alpine`（开启 AOF），`redis-cli ping` healthcheck
-- `minio`: `minio/minio`（固定标签，避免 `latest` 漂移），命名卷持久化，`/minio/health/live` healthcheck；启动时创建 Bucket 并设匿名只读策略，对外 URL 走 `MINIO_PUBLIC_URL`（内部 API 走 `MINIO_ENDPOINT`）
-- `api`: 多阶段 `uv` 构建，非 root 运行，`depends_on: service_healthy`，**唯一**执行 `alembic upgrade head` 的容器
-- `worker`: 复用 `api` 镜像，`depends_on: api` / `postgres` / `redis` 健康后启动 `uv run arq app.worker.WorkerSettings`（不重复执行数据库迁移）
+- `minio`: `cgr.dev/chainguard/minio:latest`（原 `minio/minio` 官方仓库已从 Docker Hub 下架），命名卷持久化，healthcheck 兼容 `mc ready` / `curl` / `wget`；启动时自动创建 Bucket 并设匿名只读策略，对外 URL 走 `MINIO_PUBLIC_URL`（内部 API 走 `MINIO_ENDPOINT`）
+- `api`: 多阶段 `uv` 构建，非 root 运行，`uvicorn --loop uvloop --http httptools --no-access-log`，`depends_on: service_healthy`，**唯一**执行 `alembic upgrade head` 的容器
+- `worker`: 复用 `api` 镜像，`depends_on: api` / `postgres` / `redis` 健康后启动 `arq app.worker.WorkerSettings`（不重复执行数据库迁移）
 
 ### 13.2 对齐西二在线仓库的协作规范（参考 `fzuhelper-server` / `DomTok`）
 

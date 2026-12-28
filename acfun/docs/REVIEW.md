@@ -1,8 +1,10 @@
 # Agent 0 复盘报告（AcFun 后端）
 
-## 1. 问题重述
+## 1. 这份作业到底要解决什么
 
-围绕一个可落地的视频网站后端（AcFun），按 **标准三层架构**（`api` → `services` → `repositories` + 并列外部适配层 `clients/`）完成核心业务接口、双 Token 安全体系、Redis 热门榜缓存、AI 对话 SSE 流式与断连取消、异步任务、健康探针、容器化部署与核心链路自动化测试。
+说白了就是两件事：先让 AcFun 的核心看片链路跑得起来，再把它从「勉强能跑的 Demo」改造成**分层干净、能抗并发、挂了能查、一条命令拉得起来**的后端。
+
+这次直接按标准三层架构落地（`api` → `services` → `repositories` + 并列 `clients/`），补齐 PostgreSQL 16、雪花 ID、Redis、ARQ、MinIO、AI SSE 与 WebSocket；每一步都自己跑过实测，不靠感觉交差。
 
 ## 2. 完成情况
 
@@ -68,26 +70,18 @@
 | 优化后 · 无缓存（直查 DB） | `461.8` | `40.57` | `40.28` | `52.89` | `0.260` |
 | 优化后 · Redis 缓存命中 | `2254.5` | `8.36` | `8.73` | `10.11` | `0.053` |
 
-## 4. 项目亮点与踩坑记录
+- 真实 Docker 全栈联调补充：新镜像启用 `uvloop` + `httptools` + `--no-access-log` 后，`GET /video/popular` 已在真实 **Redis 7** 上跑通 Lua 脚本（`miss → db_refreshed`、`hit → redis`），纯 ASGI `X-Request-Id` 透传正常。
 
-1. **用 AST 测试守住三层架构**：口头约定很快就会腐烂，直接写 `tests/test_architecture.py` 卡死 `services/` 禁引 FastAPI、`api/routes/` 禁引仓储/ORM/httpx、`repositories/` 禁私自 `commit()`。
-2. **排行榜缓存失效不用 `KEYS *`**：改用版本号键 `acfun:video:popular:ver`，事务 `commit` 成功后执行 `INCR` O(1) 逻辑失效所有分页组合，避免阻塞 Redis 主线程。
-3. **SSE 两段式短事务**：流式等待 LLM 期间不占数据库连接池，断连或 `CancelledError` 时新开短事务写入 `interrupted=True`，避免慢流拖干 DB 连接池。
-4. **SQL 方言与异步避坑**：SQLite 不支持 `GREATEST`，改为标准 SQL `CASE WHEN`；`likes` 部分唯一索引同时声明 `postgresql_where` 与 `sqlite_where`；`pwdlib[argon2]` 和 `minio` 同步 SDK 均通过 `asyncio.to_thread` 移出事件循环。
-5. **双容器迁移竞态**：Docker Compose 中仅 `api` 执行 `alembic upgrade head`，`worker` 仅等待依赖健康后消费 ARQ 队列。
-6. **真实 Docker 全栈联调抓出的 4 个实战坑（已全部修复）**：
-   - `minio/minio` 官方镜像已从 Docker Hub 下架导致 `pull access denied`，切换为免登录可拉取的 `cgr.dev/chainguard/minio:latest`；
-   - `postgres` 挂载 `sql/init.sql` 与 `api` 执行 `alembic upgrade head` 双重初始化触发 `relation "users" already exists`，改为由 Alembic 单一数据源管理容器内建表；
-   - MinIO `compose_object` 要求非末尾分片 ≥ 5MB（小分片直接报 `ValueError`），已在 `MinioStorageClient.compose_parts` 中增加小分片自动合并回退；
-   - `curl -N` 断连触发 `asyncio.CancelledError` 时，`finally` 中普通 `await db.commit()` 会被二次取消导致 `interrupted=true` 未落库，已改为 `asyncio.create_task` + `asyncio.shield` 保护短事务提交。
-7. **深度性能审查落地（7 项实打实的优化）**：
-   - 将 Starlette `BaseHTTPMiddleware` 重写为纯 ASGI 中间件（消除每请求 TaskGroup/内存流开销，且不干扰 SSE 断连信号）；
-   - `GET /video/popular` 改为按需借用 DB 会话（缓存命中 0 次连接池借出），并用单次 Redis Lua 脚本原子读取版本号与缓存值（2 RTT → 1 RTT，对不支持 Lua 的客户端用 `WeakSet` 记忆回退避免重复报错）；
-   - 缓存中直接存预序列化 JSON（`id` 字符串化、时间已格式化），命中后直接 `JSONResponse` 返回，跳过 `datetime.fromisoformat()` 与 Pydantic 二次校验；
-   - `incr_like_count` / `incr_comment_count` 改用单条 `UPDATE ... RETURNING`（2 SQL RTT → 1 SQL RTT）；
-   - `recalc_counts` 由 `3N+1` 循环查库爆炸改为批量 `GROUP BY` 聚合，仅更新真正存在偏差的行；
-   - `like_action` 仅在 DB 状态实际变更时递增排行榜缓存版本号，杜绝无效取消点赞引发的缓存抖动；
-   - MinIO 上传与小分片合并改用 `SpooledTemporaryFile(max_size=5MB)` 自动溢盘保护内存；容器启动启用 `uvicorn --loop uvloop --http httptools --no-access-log`。
+## 4. 踩坑记录与取舍
+
+讲实话，这套项目最值钱的不是「写完了 35 条接口」，而是真上 Docker 跑起来以后抓出的几个坑：
+
+1. **用 AST 测试守住三层架构**：口头约定过两周必烂，不如直接写 `tests/test_architecture.py` 卡死 `services/` 禁引 FastAPI、`api/routes/` 禁引仓储/ORM/httpx、`repositories/` 禁私自 `commit()`。
+2. **排行榜缓存失效不用 `KEYS *`**：维护版本号键 `acfun:video:popular:ver`，事务 `commit` 成功后 `INCR` 一下，所有分页组合 O(1) 逻辑失效。
+3. **SSE 两段式短事务 + `asyncio.shield`**：流式等 LLM 吐字期间绝不占着 DB 连接池。更阴的是，真用 `curl -N` 断连时，Starlette 抛出的 `CancelledError` 会把 `finally:` 里普通的 `await db.commit()` 也一起取消掉——后来包了 `asyncio.create_task` + `asyncio.shield` 才让 `interrupted=true` 稳稳落进 PostgreSQL。
+4. **`minio/minio` 撤库 & 5MB 分片门槛**：拉镜像时直接吃了个 `pull access denied`，换成了免登录可用的 `cgr.dev/chainguard/minio:latest`；合并分片时又撞上 S3 协议硬限制（非末尾分片必须 ≥ 5MB），只好做了「大文件服务端 `compose_object` + 小分片流式合并回退」。
+5. **双重初始化冲突 & 并发迁移竞态**：`postgres` 挂载 `sql/init.sql` 再加 `api` 跑 `alembic upgrade head`，首启直接报 `relation "users" already exists`；干脆让 Alembic 当容器内唯一数据源，`worker` 也不重复跑迁移。
+6. **压测后顺手挤掉的 7 处水分**：去掉 Starlette `BaseHTTPMiddleware` 换纯 ASGI 中间件；`GET /video/popular` 缓存命中不借 DB 连接、单次 Lua RTT 取版本+值（用 `WeakSet` 记不支持 Lua 的客户端回退）；存预序列化 JSON 直接 `JSONResponse` 返回；计数更新改 `UPDATE ... RETURNING`；`recalc_counts` 从 `3N+1` 改批量 `GROUP BY`；无效取关不再误刷排行榜缓存；MinIO 上传改 `SpooledTemporaryFile(max_size=5MB)` 溢盘，容器启动开 `uvloop` + `httptools`。
 
 ## 5. 单体 vs 微服务取舍（进阶思考）
 
