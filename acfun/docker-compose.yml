@@ -10,7 +10,7 @@ services:
       - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      # 表结构统一由 api 容器的 alembic upgrade head 管理，避免与 docker-entrypoint-initdb.d 双重初始化冲突
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-acfun} -d ${POSTGRES_DB:-acfun}"]
       interval: 5s
@@ -32,7 +32,8 @@ services:
       retries: 10
 
   minio:
-    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
+    # 注：minio/minio 官方仓库已从 Docker Hub 下架，使用免登录可拉取的 Chainguard 构建
+    image: cgr.dev/chainguard/minio:latest
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
@@ -44,7 +45,7 @@ services:
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:9000/minio/health/live || exit 1"]
+      test: ["CMD-SHELL", "mc ready local >/dev/null 2>&1 || curl -sf http://localhost:9000/minio/health/live || wget -qO- http://localhost:9000/minio/health/live >/dev/null"]
       interval: 10s
       timeout: 5s
       retries: 10

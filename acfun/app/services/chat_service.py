@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 
@@ -159,24 +160,35 @@ async def stream_chat_events(
         yield _sse_event("error", {"message": error_text})
     finally:
         SSE_ACTIVE_STREAMS.dec()
-        # 阶段二：新开短事务落库助手回复（即便是中途取消也记录 interrupted 标记）
+        # 阶段二：新开短事务落库助手回复；CancelledError 下必须用 shield 避免写库被二次取消
         assistant_msg_id = generate_id()
-        try:
-            async with session_factory() as db:
-                repo = ChatRepository(db)
-                await repo.create_message(
-                    ChatMessage(
-                        id=assistant_msg_id,
-                        session_id=active_session_id,
-                        role="assistant",
-                        content="".join(collected),
-                        interrupted=interrupted,
+        reply_content = "".join(collected)
+        reply_interrupted = interrupted
+
+        async def _persist_reply() -> None:
+            try:
+                async with session_factory() as db:
+                    repo = ChatRepository(db)
+                    await repo.create_message(
+                        ChatMessage(
+                            id=assistant_msg_id,
+                            session_id=active_session_id,
+                            role="assistant",
+                            content=reply_content,
+                            interrupted=reply_interrupted,
+                        )
                     )
-                )
-                await repo.touch_session(active_session_id)
-                await db.commit()
-        except Exception as exc:
-            logger.error("sse_persist_reply_failed", error=str(exc))
+                    await repo.touch_session(active_session_id)
+                    await db.commit()
+            except Exception as exc:
+                logger.error("sse_persist_reply_failed", error=str(exc))
+
+        if reply_interrupted:
+            persist_task = asyncio.create_task(_persist_reply())
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(persist_task)
+        else:
+            await _persist_reply()
 
     if not interrupted and error_text is None:
         yield _sse_event(

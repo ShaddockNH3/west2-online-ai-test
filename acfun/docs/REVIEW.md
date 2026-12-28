@@ -30,10 +30,11 @@
 - [x] 中间件与可观测性：`X-Request-Id` 透传/生成、`structlog` JSON 日志（敏感字段脱敏 + 不记 Query 串）、Prometheus `/metrics`
 - [x] AI 必补实验 1：`experiments/async_boundary.py`（5 并发对比实测通过）
 - [x] AI 必补实验 3：`experiments/retry_demo.py`（429 重试恢复、超时降级、400 不重试实测通过）
-- [x] Docker 配置文件：`Dockerfile`（多阶段 `uv` 非 root）、`docker-compose.yml`（`api` + `worker` + `postgres` + `redis` + `minio`，`docker compose config` 校验通过）、`.dockerignore`
+- [x] Docker 全栈联调：`Dockerfile`（多阶段 `uv` 非 root）、`docker-compose.yml`（`api` + `worker` + `postgres:16-alpine` + `redis:7-alpine` + `cgr.dev/chainguard/minio:latest`）、`.dockerignore`，已实跑 `docker compose up -d --build` 五容器全部 `Healthy`
+- [x] 真实联调验证：PostgreSQL 16、Redis 7 缓存（miss → hit → invalidate）、MinIO 公网下载与分片合并、ARQ 独立 `worker` 容器消费任务、`curl -N` SSE 中途断连取消并持久化 `interrupted=true`、`/health/ready` 全绿、`/metrics` 均已实测通过
+- [x] Markdown 校验：已安装 `markdownlint` 并添加 `.markdownlint.json`（仅关闭 `MD013`），全部文档通过 `markdownlint --fix`（0 错误）
 - [x] GitHub 协作规范：`.github/PULL_REQUEST_TEMPLATE.md`、`.github/workflows/ci.yml`、`.github/dependabot.yml`、`Makefile`
 - [x] 自动化测试：`18 passed`（含 AST、雪花 ID、双 Token、越权、缓存降级、SSE 断连、WS 聊天、Jobs、健康探针）
-- [ ] 待实机联调：在启动 Docker Desktop 后执行 `docker compose up -d --build` 实测真 PostgreSQL + Redis + MinIO + ARQ Worker 与 `curl` 中途断连 SSE
 
 ## 3. 实测数据记录
 
@@ -72,6 +73,11 @@
 3. **SSE 两段式短事务**：流式等待 LLM 期间不占数据库连接池，断连或 `CancelledError` 时新开短事务写入 `interrupted=True`，避免慢流拖干 DB 连接池。
 4. **SQL 方言与异步避坑**：SQLite 不支持 `GREATEST`，改为标准 SQL `CASE WHEN`；`likes` 部分唯一索引同时声明 `postgresql_where` 与 `sqlite_where`；`pwdlib[argon2]` 和 `minio` 同步 SDK 均通过 `asyncio.to_thread` 移出事件循环。
 5. **双容器迁移竞态**：Docker Compose 中仅 `api` 执行 `alembic upgrade head`，`worker` 仅等待依赖健康后消费 ARQ 队列。
+6. **真实 Docker 全栈联调抓出的 4 个实战坑（已全部修复）**：
+   - `minio/minio` 官方镜像已从 Docker Hub 下架导致 `pull access denied`，切换为免登录可拉取的 `cgr.dev/chainguard/minio:latest`；
+   - `postgres` 挂载 `sql/init.sql` 与 `api` 执行 `alembic upgrade head` 双重初始化触发 `relation "users" already exists`，改为由 Alembic 单一数据源管理容器内建表；
+   - MinIO `compose_object` 要求非末尾分片 ≥ 5MB（小分片直接报 `ValueError`），已在 `MinioStorageClient.compose_parts` 中增加小分片自动合并回退；
+   - `curl -N` 断连触发 `asyncio.CancelledError` 时，`finally` 中普通 `await db.commit()` 会被二次取消导致 `interrupted=true` 未落库，已改为 `asyncio.create_task` + `asyncio.shield` 保护短事务提交。
 
 ## 5. 单体 vs 微服务取舍（进阶思考）
 

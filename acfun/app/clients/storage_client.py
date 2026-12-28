@@ -209,14 +209,39 @@ class MinioStorageClient:
     async def compose_parts(
         self, upload_id: int, part_numbers: list[int], dest_key: str, content_type: str
     ) -> str:
-        _ = content_type
-        sources = [
-            ComposeSource(self.bucket, f"_parts/{upload_id}/{num:06d}.part")
-            for num in sorted(part_numbers)
-        ]
+        sorted_nums = sorted(part_numbers)
+        part_keys = [f"_parts/{upload_id}/{num:06d}.part" for num in sorted_nums]
+        min_s3_part_size = 5 * 1024 * 1024
 
         def _compose() -> None:
-            self._client.compose_object(self.bucket, dest_key.lstrip("/"), sources)
+            # S3/MinIO compose_object 要求所有非末尾分片 >= 5MB；小分片回退合并上传
+            can_server_compose = True
+            for pk in part_keys[:-1]:
+                stat = self._client.stat_object(self.bucket, pk)
+                if (stat.size or 0) < min_s3_part_size:
+                    can_server_compose = False
+                    break
+
+            if can_server_compose and len(part_keys) > 0:
+                sources = [ComposeSource(self.bucket, pk) for pk in part_keys]
+                self._client.compose_object(self.bucket, dest_key.lstrip("/"), sources)
+                return
+
+            merged = bytearray()
+            for pk in part_keys:
+                resp = self._client.get_object(self.bucket, pk)
+                try:
+                    merged.extend(resp.read())
+                finally:
+                    resp.close()
+                    resp.release_conn()
+            self._client.put_object(
+                bucket_name=self.bucket,
+                object_name=dest_key.lstrip("/"),
+                data=io.BytesIO(merged),
+                length=len(merged),
+                content_type=content_type,
+            )
 
         await asyncio.to_thread(_compose)
         await self.cleanup_parts(upload_id)

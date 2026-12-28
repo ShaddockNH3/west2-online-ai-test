@@ -74,7 +74,7 @@ make bench       # 运行排行榜无缓存 vs Redis 缓存压测
 ## 已知问题与待核项
 
 - 作业 1 / Bonus 的少数路由路径需在导入 Apifox 前对照线上 `https://doc.west2.online/` 做最终字段核对。
-- 本机无常驻 `psql` / `redis-server`，自动化测试使用 SQLite + `FakeRedis` + `local` + `inline`；真 PG/Redis/MinIO 联调请通过 `docker compose up -d --build` 验证。
+- `pytest` 使用 SQLite + `FakeRedis` + `local` + `inline` 保证 CI 秒级可跑；完整 PG 16 + Redis 7 + MinIO + ARQ Worker 已通过 `docker compose up -d --build` 实机联调。
 
 ## 致谢
 
