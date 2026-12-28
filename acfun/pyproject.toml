@@ -1,0 +1,59 @@
+[project]
+name = "acfun-backend"
+version = "0.1.0"
+description = "AcFun 视频网站后端（FastAPI 标准三层架构 + PostgreSQL + Redis + ARQ + MinIO + AI SSE + WebSocket）"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "python-multipart>=0.0.18",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncpg>=0.30",
+    "aiosqlite>=0.20",
+    "alembic>=1.14",
+    "redis>=5.2",
+    "arq>=0.26",
+    "minio>=7.2",
+    "pwdlib[argon2]>=0.2",
+    "pyjwt>=2.10",
+    "pyotp>=2.9",
+    "qrcode[pil]>=8.0",
+    "cryptography>=44.0",
+    "httpx>=0.28",
+    "structlog>=24.4",
+    "prometheus-client>=0.21",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "fakeredis>=2.26",
+    "ruff>=0.8",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*.py" = ["E402"]
+"experiments/*.py" = ["E402"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
