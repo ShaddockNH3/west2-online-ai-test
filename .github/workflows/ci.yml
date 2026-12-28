@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "2026"
+      - feat/**
+  pull_request:
+    branches:
+      - "2026"
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: acfun
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: acfun/uv.lock
+      - name: Sync dependencies (verify uv.lock)
+        run: uv sync --locked --dev
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: acfun
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: acfun/uv.lock
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+      - name: Run ruff check
+        run: uv run ruff check .
+
+  test:
+    name: Unit Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: acfun
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: acfun/uv.lock
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+      - name: Run pytest
+        run: uv run pytest -v
+      - name: Run retry experiment check
+        run: uv run python experiments/retry_demo.py
