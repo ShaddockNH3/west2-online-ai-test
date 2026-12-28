@@ -59,12 +59,14 @@
 
 ### 3.4 热门排行榜压测对比（`scripts/benchmark.py`，120 请求 / 20 并发）
 
-> 注：本机无常驻 PG/Redis，以下为 ASGI + SQLite + `FakeRedis` 离线对照数据；上线 PG + 真 Redis 后绝对值会变化，但缓存减少 DB 排序压力的相对收益一致。
+> 注：本机无常驻 PG/Redis，以下为 ASGI + SQLite + `FakeRedis` 离线对照数据；优化后已关闭压测脚本逐请求 stdout 日志以避免终端 I/O 噪声，同时叠加了纯 ASGI 中间件、命中缓存零 DB 会话借出、预序列化 JSON 直返等优化。
 
-| 场景 | QPS | Avg (ms) | P50 (ms) | P95 (ms) | 总耗时 (s) |
+| 阶段 / 场景 | QPS | Avg (ms) | P50 (ms) | P95 (ms) | 总耗时 (s) |
 | --- | --- | --- | --- | --- | --- |
-| 无缓存（每次直查 DB） | `445.4` | `42.71` | `41.80` | `56.90` | `0.269` |
-| Redis 缓存命中 | `1593.3` | `11.86` | `12.14` | `14.46` | `0.075` |
+| 优化前 · 无缓存（直查 DB） | `445.4` | `42.71` | `41.80` | `56.90` | `0.269` |
+| 优化前 · Redis 缓存命中 | `1593.3` | `11.86` | `12.14` | `14.46` | `0.075` |
+| 优化后 · 无缓存（直查 DB） | `461.8` | `40.57` | `40.28` | `52.89` | `0.260` |
+| 优化后 · Redis 缓存命中 | `2254.5` | `8.36` | `8.73` | `10.11` | `0.053` |
 
 ## 4. 项目亮点与踩坑记录
 
@@ -78,6 +80,14 @@
    - `postgres` 挂载 `sql/init.sql` 与 `api` 执行 `alembic upgrade head` 双重初始化触发 `relation "users" already exists`，改为由 Alembic 单一数据源管理容器内建表；
    - MinIO `compose_object` 要求非末尾分片 ≥ 5MB（小分片直接报 `ValueError`），已在 `MinioStorageClient.compose_parts` 中增加小分片自动合并回退；
    - `curl -N` 断连触发 `asyncio.CancelledError` 时，`finally` 中普通 `await db.commit()` 会被二次取消导致 `interrupted=true` 未落库，已改为 `asyncio.create_task` + `asyncio.shield` 保护短事务提交。
+7. **深度性能审查落地（7 项实打实的优化）**：
+   - 将 Starlette `BaseHTTPMiddleware` 重写为纯 ASGI 中间件（消除每请求 TaskGroup/内存流开销，且不干扰 SSE 断连信号）；
+   - `GET /video/popular` 改为按需借用 DB 会话（缓存命中 0 次连接池借出），并用单次 Redis Lua 脚本原子读取版本号与缓存值（2 RTT → 1 RTT，对不支持 Lua 的客户端用 `WeakSet` 记忆回退避免重复报错）；
+   - 缓存中直接存预序列化 JSON（`id` 字符串化、时间已格式化），命中后直接 `JSONResponse` 返回，跳过 `datetime.fromisoformat()` 与 Pydantic 二次校验；
+   - `incr_like_count` / `incr_comment_count` 改用单条 `UPDATE ... RETURNING`（2 SQL RTT → 1 SQL RTT）；
+   - `recalc_counts` 由 `3N+1` 循环查库爆炸改为批量 `GROUP BY` 聚合，仅更新真正存在偏差的行；
+   - `like_action` 仅在 DB 状态实际变更时递增排行榜缓存版本号，杜绝无效取消点赞引发的缓存抖动；
+   - MinIO 上传与小分片合并改用 `SpooledTemporaryFile(max_size=5MB)` 自动溢盘保护内存；容器启动启用 `uvicorn --loop uvloop --http httptools --no-access-log`。
 
 ## 5. 单体 vs 微服务取舍（进阶思考）
 

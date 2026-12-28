@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import statistics
 import sys
 import tempfile
@@ -81,6 +82,8 @@ async def run_bench(client: httpx.AsyncClient, label: str, url: str) -> dict:
 
 
 async def main() -> None:
+    # 关闭压测期间的逐请求 stdout 日志，避免终端 I/O 干扰真实服务端延迟
+    logging.disable(logging.CRITICAL)
     init_id_generator(1)
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "bench.db"

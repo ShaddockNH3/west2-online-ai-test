@@ -10,7 +10,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any
 
 from redis.asyncio import Redis
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.clients.storage_client import StorageClient
 from app.core.config import Settings
@@ -18,7 +18,7 @@ from app.core.exceptions import BadRequestError, NotFoundError, PermissionDenied
 from app.core.id_gen import generate_id
 from app.core.logging import get_logger
 from app.core.metrics import CACHE_OPERATIONS_TOTAL
-from app.core.redis import SingleFlight, redis_lock
+from app.core.redis import SingleFlight, get_versioned_cache, redis_lock
 from app.models.video import UploadSession, Video
 from app.repositories.upload_repo import UploadSessionRepository
 from app.repositories.video_repo import VideoRepository
@@ -56,9 +56,10 @@ def _parse_date_boundary(raw: str | None, *, is_end: bool) -> datetime | None:
 
 
 def _video_to_cache_dict(v: Video) -> dict[str, Any]:
+    """预序列化为最终响应格式（id 为 str、时间已格式化），缓存命中零转换开销。"""
     return {
-        "id": v.id,
-        "user_id": v.user_id,
+        "id": str(v.id),
+        "user_id": str(v.user_id),
         "title": v.title,
         "description": v.description,
         "video_url": v.video_url,
@@ -66,14 +67,95 @@ def _video_to_cache_dict(v: Video) -> dict[str, Any]:
         "visit_count": v.visit_count,
         "like_count": v.like_count,
         "comment_count": v.comment_count,
-        "created_at": v.created_at.isoformat(),
+        "created_at": v.created_at.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
 
-def _cache_dict_to_video_payload(d: dict[str, Any]) -> dict[str, Any]:
+async def get_popular_videos_fast(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    redis: Redis | None,
+    page_num: int,
+    page_size: int,
+) -> dict[str, Any]:
+    """高性能排行榜入口：Redis 命中时零 DB 会话借出、单次 Lua RTT 读取、直接返回预序列化信封。"""
+    validate_pagination(page_num, page_size)
+
+    async def _query_db() -> tuple[list[dict[str, Any]], int]:
+        async with session_factory() as db:
+            db_items, db_total = await VideoRepository(db).list_popular(page_num, page_size)
+            return [_video_to_cache_dict(v) for v in db_items], db_total
+
+    cacheable = redis is not None and page_num <= settings.ranking_cache_max_pages
+    if not cacheable:
+        items, total = await _query_db()
+        return {"items": items, "total": total, "cache_hit": False, "source": "db"}
+
+    assert redis is not None
+    suffix = f":p{page_num}:s{page_size}"
+    try:
+        _, cache_key, cached = await get_versioned_cache(
+            redis, POPULAR_VERSION_KEY, "acfun:video:popular:v", suffix
+        )
+        if cached is not None:
+            payload = json.loads(cached)
+            CACHE_OPERATIONS_TOTAL.labels(cache_name="popular", status="hit").inc()
+            return {
+                "items": payload["items"],
+                "total": int(payload["total"]),
+                "cache_hit": True,
+                "source": "redis",
+            }
+    except Exception as exc:
+        CACHE_OPERATIONS_TOTAL.labels(cache_name="popular", status="degraded").inc()
+        logger.warning("popular_cache_read_degraded", error=str(exc))
+        items, total = await _query_db()
+        return {"items": items, "total": total, "cache_hit": False, "source": "db_fallback"}
+
+    CACHE_OPERATIONS_TOTAL.labels(cache_name="popular", status="miss").inc()
+
+    async def _load_and_fill() -> tuple[list[dict[str, Any]], int]:
+        lock_key = f"{cache_key}:lock"
+        async with redis_lock(redis, lock_key, ttl_ms=3000) as acquired:
+            if acquired:
+                try:
+                    again = await redis.get(cache_key)
+                    if again is not None:
+                        data = json.loads(again)
+                        return data["items"], int(data["total"])
+                except Exception:
+                    pass
+
+            serialized, db_total = await _query_db()
+            if db_total == 0:
+                ttl = settings.ranking_cache_empty_ttl
+            else:
+                jitter = random.randint(
+                    -settings.ranking_cache_jitter, settings.ranking_cache_jitter
+                )
+                ttl = max(5, settings.ranking_cache_ttl + jitter)
+            if acquired:
+                try:
+                    await redis.set(
+                        cache_key,
+                        json.dumps(
+                            {"items": serialized, "total": db_total},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                        ex=ttl,
+                    )
+                except Exception as exc:
+                    logger.warning("popular_cache_write_degraded", error=str(exc))
+            return serialized, db_total
+
+    loaded_items, loaded_total = await _popular_singleflight.do(cache_key, _load_and_fill)
     return {
-        **d,
-        "created_at": datetime.fromisoformat(d["created_at"]),
+        "items": loaded_items,
+        "total": loaded_total,
+        "cache_hit": False,
+        "source": "db_refreshed",
     }
 
 
@@ -197,7 +279,7 @@ class VideoService:
     async def get_popular(
         self, page_num: int, page_size: int
     ) -> tuple[list[dict[str, Any]], int, bool, str]:
-        """热门排行榜：带版本号失效、穿透空缓存、SingleFlight+Redis 短锁防击穿、TTL 抖动防雪崩与故障降级。"""
+        """保留实例方法接口（兼容直接调用 VideoService.get_popular）。"""
         validate_pagination(page_num, page_size)
         cacheable = self.redis is not None and page_num <= self.settings.ranking_cache_max_pages
         if not cacheable:
@@ -206,18 +288,16 @@ class VideoService:
 
         assert self.redis is not None
         try:
-            ver = await self.redis.get(POPULAR_VERSION_KEY) or "0"
-            cache_key = f"acfun:video:popular:v{ver}:p{page_num}:s{page_size}"
-            cached = await self.redis.get(cache_key)
+            _, cache_key, cached = await get_versioned_cache(
+                self.redis,
+                POPULAR_VERSION_KEY,
+                "acfun:video:popular:v",
+                f":p{page_num}:s{page_size}",
+            )
             if cached is not None:
                 payload = json.loads(cached)
                 CACHE_OPERATIONS_TOTAL.labels(cache_name="popular", status="hit").inc()
-                return (
-                    [_cache_dict_to_video_payload(x) for x in payload["items"]],
-                    int(payload["total"]),
-                    True,
-                    "redis",
-                )
+                return payload["items"], int(payload["total"]), True, "redis"
         except Exception as exc:
             CACHE_OPERATIONS_TOTAL.labels(cache_name="popular", status="degraded").inc()
             logger.warning("popular_cache_read_degraded", error=str(exc))
@@ -225,46 +305,32 @@ class VideoService:
             return [_video_to_cache_dict(v) for v in items], total, False, "db_fallback"
 
         CACHE_OPERATIONS_TOTAL.labels(cache_name="popular", status="miss").inc()
-
-        async def _load_and_fill() -> tuple[list[dict[str, Any]], int]:
-            lock_key = f"{cache_key}:lock"
-            async with redis_lock(self.redis, lock_key, ttl_ms=3000) as acquired:
-                if acquired:
-                    try:
-                        # 二次检查（double-check）防止锁等待期间已经被前一个请求填好
-                        again = await self.redis.get(cache_key)
-                        if again is not None:
-                            data = json.loads(again)
-                            return (
-                                [_cache_dict_to_video_payload(x) for x in data["items"]],
-                                int(data["total"]),
-                            )
-                    except Exception:
-                        pass
-
-                db_items, db_total = await self.video_repo.list_popular(page_num, page_size)
-                serialized = [_video_to_cache_dict(v) for v in db_items]
-                # 防雪崩（随机抖动）+ 防穿透（空列表短 TTL）
-                if db_total == 0:
-                    ttl = self.settings.ranking_cache_empty_ttl
-                else:
-                    jitter = random.randint(
-                        -self.settings.ranking_cache_jitter, self.settings.ranking_cache_jitter
-                    )
-                    ttl = max(5, self.settings.ranking_cache_ttl + jitter)
-                if acquired:
-                    try:
-                        await self.redis.set(
-                            cache_key,
-                            json.dumps({"items": serialized, "total": db_total}),
-                            ex=ttl,
-                        )
-                    except Exception as exc:
-                        logger.warning("popular_cache_write_degraded", error=str(exc))
-                return [_cache_dict_to_video_payload(x) for x in serialized], db_total
-
-        loaded_items, loaded_total = await _popular_singleflight.do(cache_key, _load_and_fill)
-        return loaded_items, loaded_total, False, "db_refreshed"
+        db_items, db_total = await self.video_repo.list_popular(page_num, page_size)
+        serialized = [_video_to_cache_dict(v) for v in db_items]
+        ttl = (
+            self.settings.ranking_cache_empty_ttl
+            if db_total == 0
+            else max(
+                5,
+                self.settings.ranking_cache_ttl
+                + random.randint(
+                    -self.settings.ranking_cache_jitter, self.settings.ranking_cache_jitter
+                ),
+            )
+        )
+        try:
+            await self.redis.set(
+                cache_key,
+                json.dumps(
+                    {"items": serialized, "total": db_total},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                ex=ttl,
+            )
+        except Exception as exc:
+            logger.warning("popular_cache_write_degraded", error=str(exc))
+        return serialized, db_total, False, "db_refreshed"
 
     # ---------------- Bonus：分片上传 ----------------
 

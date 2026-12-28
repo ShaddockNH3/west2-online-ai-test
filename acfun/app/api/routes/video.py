@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, Form, Path, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.deps import (
     get_app_settings,
     get_current_user,
     get_db,
     get_redis,
+    get_session_factory,
     get_storage,
     iter_upload_file,
     limit_upload,
@@ -28,7 +30,7 @@ from app.schemas.video import (
     VideoItem,
 )
 from app.services.common import parse_snowflake_id
-from app.services.video_service import VideoService
+from app.services.video_service import VideoService, get_popular_videos_fast
 
 router = APIRouter(prefix="/video", tags=["视频"])
 
@@ -107,20 +109,19 @@ async def search_videos(
 async def popular_videos(
     page_num: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=50),
-    db: AsyncSession = Depends(get_db),
+    session_factory: async_sessionmaker[AsyncSession] = Depends(get_session_factory),
     settings: Settings = Depends(get_app_settings),
     redis: Redis | None = Depends(get_redis),
 ):
-    service = VideoService(db, settings, redis=redis)
-    items, total, cache_hit, source = await service.get_popular(page_num, page_size)
-    return ok(
-        PopularVideoPage(
-            items=[VideoItem(**v) for v in items],
-            total=total,
-            cache_hit=cache_hit,
-            source=source,
-        )
+    data = await get_popular_videos_fast(
+        session_factory=session_factory,
+        settings=settings,
+        redis=redis,
+        page_num=page_num,
+        page_size=page_size,
     )
+    # 缓存数据已预序列化为最终契约格式，直接 JSONResponse 跳过 Pydantic 二次校验
+    return JSONResponse(content={"base": {"code": 10000, "msg": "success"}, "data": data})
 
 
 @router.get("/feed", response_model=ApiResponse[FeedPage])

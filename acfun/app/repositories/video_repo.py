@@ -129,54 +129,67 @@ class VideoRepository:
         return items, total
 
     async def incr_like_count(self, video_id: int, delta: int) -> int:
+        """单条 UPDATE ... RETURNING 原子增减计数（省去二次 SELECT 往返与竞态）。"""
         if delta >= 0:
             expr = Video.like_count + delta
         else:
             step = abs(delta)
             expr = case((Video.like_count > step, Video.like_count - step), else_=0)
-        stmt = update(Video).where(Video.id == video_id).values(like_count=expr)
-        await self.session.execute(stmt)
+        stmt = (
+            update(Video)
+            .where(Video.id == video_id)
+            .values(like_count=expr)
+            .returning(Video.like_count)
+        )
+        result = await self.session.execute(stmt)
         await self.session.flush()
-        result = await self.session.execute(select(Video.like_count).where(Video.id == video_id))
         return int(result.scalar_one())
 
     async def incr_comment_count(self, video_id: int, delta: int) -> int:
+        """单条 UPDATE ... RETURNING 原子增减评论数。"""
         if delta >= 0:
             expr = Video.comment_count + delta
         else:
             step = abs(delta)
             expr = case((Video.comment_count > step, Video.comment_count - step), else_=0)
-        stmt = update(Video).where(Video.id == video_id).values(comment_count=expr)
-        await self.session.execute(stmt)
+        stmt = (
+            update(Video)
+            .where(Video.id == video_id)
+            .values(comment_count=expr)
+            .returning(Video.comment_count)
+        )
+        result = await self.session.execute(stmt)
         await self.session.flush()
-        result = await self.session.execute(select(Video.comment_count).where(Video.id == video_id))
         return int(result.scalar_one())
 
     async def recalc_counts(self, video_id: int | None = None) -> int:
-        """幂等校准视频点赞数与评论数（用于 ARQ 补偿任务）。"""
-        stmt = select(Video.id)
+        """批量 GROUP BY 聚合校准（O(1) 读查询，仅更新真正存在偏差的视频，消除 3N+1）。"""
+        video_stmt = select(Video.id, Video.like_count, Video.comment_count)
+        like_stmt = (
+            select(Like.video_id, func.count(Like.id))
+            .where(Like.video_id.is_not(None))
+            .group_by(Like.video_id)
+        )
+        comment_stmt = select(Comment.video_id, func.count(Comment.id)).group_by(Comment.video_id)
         if video_id is not None:
-            stmt = stmt.where(Video.id == video_id)
-        ids = list((await self.session.execute(stmt)).scalars().all())
-        for vid in ids:
-            like_cnt = int(
-                (
-                    await self.session.execute(
-                        select(func.count(Like.id)).where(Like.video_id == vid)
-                    )
-                ).scalar_one()
-            )
-            comment_cnt = int(
-                (
-                    await self.session.execute(
-                        select(func.count(Comment.id)).where(Comment.video_id == vid)
-                    )
-                ).scalar_one()
-            )
-            await self.session.execute(
-                update(Video)
-                .where(Video.id == vid)
-                .values(like_count=like_cnt, comment_count=comment_cnt)
-            )
+            video_stmt = video_stmt.where(Video.id == video_id)
+            like_stmt = like_stmt.where(Like.video_id == video_id)
+            comment_stmt = comment_stmt.where(Comment.video_id == video_id)
+
+        videos = list((await self.session.execute(video_stmt)).all())
+        like_map = {int(k): int(v) for k, v in (await self.session.execute(like_stmt)).all()}
+        comment_map = {int(k): int(v) for k, v in (await self.session.execute(comment_stmt)).all()}
+
+        updated = 0
+        for vid, cur_likes, cur_comments in videos:
+            new_likes = like_map.get(int(vid), 0)
+            new_comments = comment_map.get(int(vid), 0)
+            if cur_likes != new_likes or cur_comments != new_comments:
+                await self.session.execute(
+                    update(Video)
+                    .where(Video.id == vid)
+                    .values(like_count=new_likes, comment_count=new_comments)
+                )
+                updated += 1
         await self.session.flush()
-        return len(ids)
+        return updated

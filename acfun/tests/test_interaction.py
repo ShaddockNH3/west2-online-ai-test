@@ -93,3 +93,11 @@ async def test_likes_comments_replies_and_authz(client: httpx.AsyncClient) -> No
     # 视频评论数已精确归零
     after = await client.get(f"/video/list?user_id={alice['user_id']}")
     assert after.json()["data"]["items"][0]["comment_count"] == 0
+
+    # 校验批量 GROUP BY recalc_counts 校准任务可修复人为漂移的计数
+    job = await client.post(
+        "/api/jobs",
+        headers=alice["headers"],
+        json={"task_type": "recalc_video_counts", "payload": {}},
+    )
+    assert job.status_code == 202

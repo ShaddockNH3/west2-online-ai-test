@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import shutil
+import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Protocol
@@ -165,28 +166,31 @@ class MinioStorageClient:
     async def save_stream(
         self, key: str, chunks: AsyncIterator[bytes], content_type: str, max_bytes: int
     ) -> str:
-        # 边读边落入临时字节缓冲（配合 max_bytes 严格限制），避免无界内存占用
-        buf = bytearray()
-        async for chunk in chunks:
-            if not chunk:
-                continue
-            if len(buf) + len(chunk) > max_bytes:
-                raise BadRequestError(f"文件大小超过上限（{max_bytes // (1024 * 1024)}MB）")
-            buf.extend(chunk)
-        if not buf:
-            raise BadRequestError("上传文件不能为空")
+        # 超过 5MB 自动溢盘到临时文件，防止多人并发传 50MB 大视频撑爆 API 内存
+        total_written = 0
+        with tempfile.SpooledTemporaryFile(max_size=5 * 1024 * 1024) as spooled:
+            async for chunk in chunks:
+                if not chunk:
+                    continue
+                total_written += len(chunk)
+                if total_written > max_bytes:
+                    raise BadRequestError(f"文件大小超过上限（{max_bytes // (1024 * 1024)}MB）")
+                await asyncio.to_thread(spooled.write, chunk)
+            if total_written == 0:
+                raise BadRequestError("上传文件不能为空")
+            spooled.seek(0)
 
-        def _put() -> None:
-            self._ensure_bucket_sync()
-            self._client.put_object(
-                bucket_name=self.bucket,
-                object_name=key.lstrip("/"),
-                data=io.BytesIO(buf),
-                length=len(buf),
-                content_type=content_type,
-            )
+            def _put() -> None:
+                self._ensure_bucket_sync()
+                self._client.put_object(
+                    bucket_name=self.bucket,
+                    object_name=key.lstrip("/"),
+                    data=spooled,
+                    length=total_written,
+                    content_type=content_type,
+                )
 
-        await asyncio.to_thread(_put)
+            await asyncio.to_thread(_put)
         return self._public_object_url(key)
 
     async def save_part(self, upload_id: int, part_number: int, data: bytes) -> tuple[int, str]:
@@ -227,21 +231,25 @@ class MinioStorageClient:
                 self._client.compose_object(self.bucket, dest_key.lstrip("/"), sources)
                 return
 
-            merged = bytearray()
-            for pk in part_keys:
-                resp = self._client.get_object(self.bucket, pk)
-                try:
-                    merged.extend(resp.read())
-                finally:
-                    resp.close()
-                    resp.release_conn()
-            self._client.put_object(
-                bucket_name=self.bucket,
-                object_name=dest_key.lstrip("/"),
-                data=io.BytesIO(merged),
-                length=len(merged),
-                content_type=content_type,
-            )
+            total_len = 0
+            with tempfile.SpooledTemporaryFile(max_size=5 * 1024 * 1024) as merged:
+                for pk in part_keys:
+                    resp = self._client.get_object(self.bucket, pk)
+                    try:
+                        for data_chunk in resp.stream(1024 * 1024):
+                            merged.write(data_chunk)
+                            total_len += len(data_chunk)
+                    finally:
+                        resp.close()
+                        resp.release_conn()
+                merged.seek(0)
+                self._client.put_object(
+                    bucket_name=self.bucket,
+                    object_name=dest_key.lstrip("/"),
+                    data=merged,
+                    length=total_len,
+                    content_type=content_type,
+                )
 
         await asyncio.to_thread(_compose)
         await self.cleanup_parts(upload_id)

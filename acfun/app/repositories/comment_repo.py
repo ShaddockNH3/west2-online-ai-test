@@ -68,16 +68,17 @@ class CommentRepository:
         return len(comment_ids)
 
     async def incr_like_count(self, comment_id: int, delta: int) -> int:
+        """单条 UPDATE ... RETURNING 原子增减评论点赞数。"""
         if delta >= 0:
             expr = Comment.like_count + delta
         else:
             step = abs(delta)
             expr = case((Comment.like_count > step, Comment.like_count - step), else_=0)
-        await self.session.execute(
-            update(Comment).where(Comment.id == comment_id).values(like_count=expr)
+        result = await self.session.execute(
+            update(Comment)
+            .where(Comment.id == comment_id)
+            .values(like_count=expr)
+            .returning(Comment.like_count)
         )
         await self.session.flush()
-        result = await self.session.execute(
-            select(Comment.like_count).where(Comment.id == comment_id)
-        )
         return int(result.scalar_one())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
@@ -65,6 +66,49 @@ else
     return 0
 end
 """
+
+
+_GET_VERSIONED_LUA = """
+local ver = redis.call("get", KEYS[1])
+if not ver then
+    ver = "0"
+end
+local key = ARGV[1] .. ver .. ARGV[2]
+local val = redis.call("get", key)
+return {ver, key, val}
+"""
+
+
+_lua_unsupported_clients: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+async def get_versioned_cache(
+    redis: Redis, version_key: str, key_prefix: str, key_suffix: str
+) -> tuple[str, str, str | None]:
+    """单次 Redis RTT 读取版本号与对应缓存值（不支持 Lua 时记住回退标志，避免重复报错）。"""
+    skip_lua = False
+    try:
+        skip_lua = redis in _lua_unsupported_clients
+    except TypeError:
+        skip_lua = False
+
+    if not skip_lua:
+        try:
+            res = await redis.eval(_GET_VERSIONED_LUA, 1, version_key, key_prefix, key_suffix)
+            ver = str(res[0]) if res[0] is not None else "0"
+            cache_key = str(res[1])
+            val = res[2]
+            return ver, cache_key, (str(val) if val is not None else None)
+        except Exception as exc:
+            if "unknown command" in str(exc).lower():
+                with suppress(TypeError):
+                    _lua_unsupported_clients.add(redis)
+            else:
+                raise
+    ver = await redis.get(version_key) or "0"
+    cache_key = f"{key_prefix}{ver}{key_suffix}"
+    val = await redis.get(cache_key)
+    return ver, cache_key, val
 
 
 @asynccontextmanager

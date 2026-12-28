@@ -66,3 +66,12 @@ async def test_popular_ranking_cache_and_fallback(client: httpx.AsyncClient, tes
     assert degraded.status_code == 200
     assert degraded.json()["data"]["source"] == "db_fallback"
     app.state.redis = fake_redis
+
+    # 无效取消点赞（未点赞过 v1）不应触发版本号失效，缓存应继续命中
+    await client.get("/video/popular?page_num=1&page_size=10")
+    await client.post(
+        "/like/action", headers=user["headers"], data={"video_id": v1, "action_type": 2}
+    )
+    still_hit = await client.get("/video/popular?page_num=1&page_size=10")
+    assert still_hit.status_code == 200
+    assert still_hit.json()["data"]["cache_hit"] is True

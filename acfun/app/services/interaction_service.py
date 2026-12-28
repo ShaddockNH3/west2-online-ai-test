@@ -45,13 +45,16 @@ class InteractionService:
             raise BadRequestError("action_type 仅支持 1（点赞）或 2（取消点赞）")
 
         if video_id is not None:
-            liked, count = await self._like_video(user_id, video_id, action_type)
-            await bump_popular_cache_version(self.redis)
+            liked, count, changed = await self._like_video(user_id, video_id, action_type)
+            if changed:
+                await bump_popular_cache_version(self.redis)
             return liked, count
         assert comment_id is not None
         return await self._like_comment(user_id, comment_id, action_type)
 
-    async def _like_video(self, user_id: int, video_id: int, action_type: int) -> tuple[bool, int]:
+    async def _like_video(
+        self, user_id: int, video_id: int, action_type: int
+    ) -> tuple[bool, int, bool]:
         video = await self.video_repo.get_by_id(video_id)
         if video is None:
             raise NotFoundError("视频不存在")
@@ -66,14 +69,14 @@ class InteractionService:
                 )
                 count = await self.video_repo.incr_like_count(video_id, 1)
                 await self.session.commit()
-                return True, count
+                return True, count, True
             if existing is None:
                 await self.session.commit()
-                return False, video.like_count
+                return False, video.like_count, False
             await self.like_repo.delete(existing)
             count = await self.video_repo.incr_like_count(video_id, -1)
             await self.session.commit()
-            return False, count
+            return False, count, True
         except Exception:
             await self.session.rollback()
             raise
