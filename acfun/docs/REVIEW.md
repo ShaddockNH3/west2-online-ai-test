@@ -34,15 +34,15 @@
 - [x] 真实联调验证：PostgreSQL 16、Redis 7（含 Lua 脚本 `miss → hit`）、MinIO 公网下载与分片合并、ARQ 独立 `worker` 容器消费任务、`curl -N` SSE 中途断连取消并持久化 `interrupted=true`、`/health/ready`、`/metrics` 均已实测通过
 - [x] Markdown 校验：`.markdownlint.json`（关闭 `MD013`），全部文档通过 `markdownlint --fix`
 - [x] GitHub 协作规范：`.github/PULL_REQUEST_TEMPLATE.md`、`.github/workflows/ci.yml`、`.github/dependabot.yml`、`Makefile`
-- [x] 自动化测试：`18 passed`（含 AST、雪花 ID、双 Token、越权、缓存降级、SSE 断连、WS 聊天、Jobs、健康探针）
+- [x] 自动化测试：`19 passed`（含 AST、雪花 ID、双 Token、越权、缓存降级、SSE 断连、WS 聊天、Jobs、健康探针、前缀碰撞路径穿越拦截）
 
 ## 3. 实测数据记录
 
 ### 3.1 `pytest` 与静态检查
 
-- `uv run ruff format --check .`：`88 files already formatted`
+- `uv run ruff format --check .`：`89 files already formatted`
 - `uv run ruff check .`：`All checks passed!`
-- `uv run pytest -q`：`18 passed, 1 warning in 5.40s`
+- `uv run pytest -q`：`19 passed, 1 warning in 5.34s`
 
 ### 3.2 异步边界实验（`experiments/async_boundary.py`，5 并发 × 0.4s）
 
@@ -102,7 +102,16 @@
 - **演进预留**：三层边界清晰、雪花 ID 支持多节点发号、Redis 与 MinIO 解耦存储、Worker 已独立部署。
 - **拆分时机**：当 AI 推理或视频转码需要独立算力弹性扩缩容，或多团队需要独立发版时，再沿 `services/` 边界拆分为独立服务（内部 RPC 可选用 gRPC）。
 
-## 6. 吐槽（对 `agent0.md` 的建议）
+## 6. 协作分工
+
+本项目由仓库负责人主导需求与关键决策，AI 助手负责调研、实现与验证执行：
+
+| 角色 | 主要负责内容 |
+| --- | --- |
+| **仓库负责人** | 重新设计 `Agent 0` 考核需求；追问并明确两层 / 三层 / 四层边界，最终拍板标准三层架构、PostgreSQL 16、雪花 ID、全量必做与 Bonus 范围及 Docker 部署；确定先定设计契约再动代码的流程；指定参考西二在线 `fzuhelper-server` 与社区 `AGENTS.md` 规范；推动 PR 流程、`markdownlint`、真实 Docker 联调、性能优化与安全审查；校准文档表述为克制的技术风格；后续负责对照 `doc.west2.online` 终核 Apifox 接口、审核并推送合并 PR |
+| **AI 助手** | 调研同类 FastAPI / 视频后端仓库及 `fzuhelper-server` / `DomTok` 配置，编写与同步 `docs/DESIGN.md`、`AGENTS.md`、`README.md`、`docs/REVIEW.md` 及 `.github/` 模板；实现 `app/` 三层代码、ARQ Worker、MinIO / local 存储、SSE / WebSocket、Alembic、`sql/init.sql`、Docker 配置、实验与压测脚本及 19 条 `pytest`（含 AST 依赖守卫）；在 Docker Desktop 中完成全栈联调并修复 MinIO 镜像、双重初始化、5MB 分片限制与 SSE `CancelledError` 落库问题；执行 7 项性能优化、6 项 Docker 一键部署加固与 3 处安全隐患修复；完成 `ruff`、`pytest`、`markdownlint --fix` 校验及 `feat/acfun` 本地提交 |
+
+## 7. 吐槽（对 `agent0.md` 的建议）
 
 1. 作业 1 放宽了「不限目录分层」，但正文开头仍保留「单文件塞上千行必挂」，建议补一句底线（至少按模块拆文件且用 SQLAlchemy ORM，方便迁 PG/MySQL）。
 2. `doc.west2.online` 没有 AI 对话 SSE 和 `jobs` 契约，建议在文档中给出推荐路径与事件格式。

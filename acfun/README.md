@@ -81,6 +81,8 @@ make bench       # 运行排行榜无缓存 vs Redis 缓存压测
 
 架构取舍参考：`west2-online/fzuhelper-server`、`west2-online/DomTok`、`fastapi-practices/fastapi-best-architecture`、`s3rius/FastAPI-template`、`zhanymkanov/fastapi-best-practices`。
 
+本项目的架构讨论、编码审查与文档整理过程中使用了 AI 辅助，协作约束见 [AGENTS.md](./AGENTS.md)，复盘与实测记录见 [docs/REVIEW.md](./docs/REVIEW.md)。
+
 ## License
 
 [MIT](../LICENSE)
